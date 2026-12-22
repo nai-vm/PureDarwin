@@ -419,7 +419,11 @@ struct apfsrw {
     apfs_oid_t newvol_oid;
     apfs_paddr_t newvol_paddr;
     int batch;
+    int batch_reuse;            // whole-batch in-place B-tree node reuse (no per-op rollback)
     int batch_dirty;            // a mutation is folded in but not committed
+    uint64_t *owned_ht;         // open-addressed set of 1-block paddrs owned by this batch (0=empty)
+    uint32_t owned_ht_cap;
+    uint32_t owned_ht_used;
     uint32_t batch_discarded;   // deferred entries already visited after an exclusive publish
     uint64_t batch_files;
     uint64_t batch_dirs;
@@ -1719,6 +1723,7 @@ void apfsrw_close(struct apfsrw *fs)
 #endif
     free(fs->deferred);
     free(fs->alloced);
+    free(fs->owned_ht);
     (void)ac_flush(fs);
     rec_pool_drain(fs);
     free(fs->ac_sm);
@@ -3089,14 +3094,86 @@ static void op_rollback(struct apfsrw *fs)
     fs->other_delta = fs->op_other_delta;
 }
 
+static inline uint32_t owned_ht_hash(uint64_t paddr, uint32_t mask)
+{
+    uint64_t h = paddr * 0x9e3779b97f4a7c15ULL;
+
+    return (uint32_t)((h ^ (h >> 32)) & mask);
+}
+
+static void owned_ht_clear(struct apfsrw *fs)
+{
+    if (fs->owned_ht != NULL && fs->owned_ht_cap != 0)
+        memset(fs->owned_ht, 0, (size_t)fs->owned_ht_cap * sizeof(uint64_t));
+    fs->owned_ht_used = 0;
+}
+
+static void owned_ht_add(struct apfsrw *fs, uint64_t paddr)
+{
+    uint32_t mask, slot;
+
+    if (paddr == 0)
+        return;
+    if (fs->owned_ht == NULL || fs->owned_ht_used * 2U >= fs->owned_ht_cap) {
+        uint32_t ncap = fs->owned_ht_cap ? fs->owned_ht_cap * 2U : 1024U;
+        uint64_t *nt = calloc(ncap, sizeof(uint64_t));
+        uint32_t i;
+
+        if (nt == NULL)
+            return;
+        mask = ncap - 1U;
+        for (i = 0; i < fs->owned_ht_cap; i++) {
+            uint64_t v = fs->owned_ht[i];
+
+            if (v == 0)
+                continue;
+            slot = owned_ht_hash(v, mask);
+            while (nt[slot] != 0)
+                slot = (slot + 1U) & mask;
+            nt[slot] = v;
+        }
+        free(fs->owned_ht);
+        fs->owned_ht = nt;
+        fs->owned_ht_cap = ncap;
+    }
+    mask = fs->owned_ht_cap - 1U;
+    slot = owned_ht_hash(paddr, mask);
+    while (fs->owned_ht[slot] != 0) {
+        if (fs->owned_ht[slot] == paddr)
+            return;
+        slot = (slot + 1U) & mask;
+    }
+    fs->owned_ht[slot] = paddr;
+    fs->owned_ht_used++;
+}
+
+static int owned_ht_has(const struct apfsrw *fs, uint64_t paddr)
+{
+    uint32_t mask, slot;
+
+    if (paddr == 0 || fs->owned_ht == NULL || fs->owned_ht_cap == 0)
+        return 0;
+    mask = fs->owned_ht_cap - 1U;
+    slot = owned_ht_hash(paddr, mask);
+    while (fs->owned_ht[slot] != 0) {
+        if (fs->owned_ht[slot] == paddr)
+            return 1;
+        slot = (slot + 1U) & mask;
+    }
+    return 0;
+}
+
 static void txn_rollback(struct apfsrw *fs)
 {
     uint32_t i;
 
-    if (fs->batch) {
+    if (fs->batch && !fs->batch_reuse) {
         op_rollback(fs);
         return;
     }
+    fs->batch = 0;
+    fs->batch_reuse = 0;
+    owned_ht_clear(fs);
     (void)ac_flush(fs);
     for (i = 0; i < fs->alloced_count; i++)
         free_blocks(fs, fs->alloced[i], 1);
@@ -3640,6 +3717,8 @@ take:
                     for (j = 0; j < n; j++)
                         fs->alloced[fs->alloced_count++] =
                             chunk_addr + start + j;
+                    if (fs->batch_reuse && n == 1)
+                        owned_ht_add(fs, chunk_addr + start);
                 }
                 err = APFSRW_OK;
                 goto out;
@@ -4381,6 +4460,8 @@ static int txn_owns_block(const struct apfsrw *fs, apfs_paddr_t paddr)
 
     if (paddr <= 0)
         return 0;
+    if (fs->batch && fs->batch_reuse)
+        return owned_ht_has(fs, (uint64_t)paddr);
     // in a batch only this op's blocks: an earlier op's must stay intact for a rollback to it
     for (i = fs->alloced_count; i > (fs->batch ? fs->op_alloced : 0); i--)
         if (fs->alloced[i - 1] == (uint64_t)paddr)
@@ -5749,6 +5830,7 @@ static int cow_commit(struct apfsrw *fs, apfs_paddr_t new_root,
     if (err == APFSRW_OK) {
         flush_deferred(fs);
         fs->alloced_count = 0;
+        owned_ht_clear(fs);
         fs->alloc_delta = 0;
         fs->other_delta = 0;
         fs->newvol_pending = 0;
@@ -6485,6 +6567,7 @@ int apfsrw_batch_begin(struct apfsrw *fs)
     if (fs->batch)
         return APFSRW_EINVAL;
     fs->batch = 1;
+    fs->batch_reuse = 0;
     fs->batch_dirty = 0;
     fs->batch_discarded = 0;
     fs->batch_files = 0;
@@ -6493,6 +6576,17 @@ int apfsrw_batch_begin(struct apfsrw *fs)
     fs->batch_next_oid = 0;
     op_mark(fs);
     return APFSRW_OK;
+}
+
+int apfsrw_batch_begin_fast(struct apfsrw *fs)
+{
+    int err = apfsrw_batch_begin(fs);
+
+    if (err == APFSRW_OK) {
+        fs->batch_reuse = 1;
+        owned_ht_clear(fs);
+    }
+    return err;
 }
 
 // Blocks superseded but not yet released.
@@ -6565,15 +6659,20 @@ int apfsrw_batch_end(struct apfsrw *fs)
         return APFSRW_EINVAL;
     if (!fs->batch)
         return APFSRW_EINVAL;
-    fs->batch = 0;
-    if (!fs->batch_dirty)
+    if (!fs->batch_dirty) {
+        fs->batch = 0;
+        fs->batch_reuse = 0;
+        owned_ht_clear(fs);
         return APFSRW_OK;                // Nothing was mutated
+    }
     fs->batch_dirty = 0;
     // Mutations that allocate no object still have to carry the watermark
     if (fs->batch_next_oid == 0)
         fs->batch_next_oid = rd64(&fs->apfs.apfs_next_obj_id);
     err = cow_commit(fs, fs->root_tree_paddr, fs->batch_next_oid,
         fs->batch_files, fs->batch_dirs, fs->batch_links, fs->extref_paddr, 0);
+    fs->batch = 0;
+    fs->batch_reuse = 0;
     if (err != APFSRW_OK)
         txn_rollback(fs);
     return err;
@@ -7885,6 +7984,7 @@ static int container_commit(struct apfsrw *fs)
     if (err == APFSRW_OK) {
         flush_deferred(fs);
         fs->alloced_count = 0;
+        owned_ht_clear(fs);
         fs->alloc_delta = 0;
         fs->other_delta = 0;
         fs->newvol_pending = 0;

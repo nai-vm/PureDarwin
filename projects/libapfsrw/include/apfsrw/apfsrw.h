@@ -243,6 +243,10 @@ int apfsrw_create_file(struct apfsrw *fs, const char *path, const void *data,
 // Group mutations into a single transaction:
 // one commit, one pair of fsyncs, instead of one per operation. Every mutator honours an open batch
 int apfsrw_batch_begin(struct apfsrw *fs);
+// Like apfsrw_batch_begin, but allows B-tree nodes allocated anywhere in this batch
+// to be updated in place (O(1) ownership lookup) instead of copy-on-writing per op.
+// Gives up per-op rollback in favor of whole-batch commit/rollback (ideal for offline image builders).
+int apfsrw_batch_begin_fast(struct apfsrw *fs);
 int apfsrw_batch_end(struct apfsrw *fs);
 // Kernel only. The caller must hold the container exclusive after publishing
 // the last successful mutation, so no reader can still hold its superseded view.
