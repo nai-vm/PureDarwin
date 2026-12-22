@@ -19,8 +19,8 @@ struct apfsrw;
 #include <unistd.h>
 
 #define apfsrw_getenv(n)	getenv(n)
-#define apfsrw_sync(fs)		fsync((fs)->fd)
-#define apfsrw_sync_nowait(fs)	fsync((fs)->fd)
+int apfsrw_sync(struct apfsrw *fs);
+#define apfsrw_sync_nowait(fs)	apfsrw_sync(fs)
 uint64_t apfsrw_now_ns(void);
 
 #else /* APFSRW_KERNEL */

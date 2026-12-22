@@ -378,8 +378,12 @@ struct apfs_j_file_extent_val {
 
 struct apfsrw {
     int fd;
-    // Kernel builds have no descriptor. This carries the device vnode
+    // Kernel builds have no descriptor (carries device vnode); userspace io_ops
+    // carries caller ctx when opened via apfsrw_open_io / apfsrw_mkcontainer_io.
     void *io_ctx;
+#ifndef APFSRW_KERNEL
+    const struct apfsrw_io_ops *io_ops;
+#endif
     off_t base_off;                     // container start inside the file
     uint8_t *frozen;                    // Savepoint: blocks that must not be reused
     uint64_t data_cursor;               // Where file data last landed
@@ -533,15 +537,59 @@ uint64_t apfsrw_now_ns(void)
         ? (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec : 0;
 }
 
+static int fd_io_read(void *ctx, void *buf, size_t n, uint64_t off)
+{
+    struct apfsrw *fs = (struct apfsrw *)ctx;
+
+    return pread(fs->fd, buf, n, (off_t)off + fs->base_off) == (ssize_t)n ? 0 : -1;
+}
+
+static int fd_io_write(void *ctx, const void *buf, size_t n, uint64_t off)
+{
+    struct apfsrw *fs = (struct apfsrw *)ctx;
+
+    return pwrite(fs->fd, buf, n, (off_t)off + fs->base_off) == (ssize_t)n ? 0 : -1;
+}
+
+static int fd_io_sync(void *ctx)
+{
+    struct apfsrw *fs = (struct apfsrw *)ctx;
+
+    return fsync(fs->fd);
+}
+
+int apfsrw_punch(int fd, off_t off, off_t len);
+
+static int fd_io_discard(void *ctx, uint64_t off, uint64_t n)
+{
+    struct apfsrw *fs = (struct apfsrw *)ctx;
+
+    return apfsrw_punch(fs->fd, fs->base_off + (off_t)off, (off_t)n);
+}
+
+static const struct apfsrw_io_ops fd_io_ops = {
+    fd_io_read,
+    fd_io_write,
+    fd_io_sync,
+    fd_io_discard,
+};
+
+int apfsrw_sync(struct apfsrw *fs)
+{
+    return fs->io_ops->sync != NULL ? fs->io_ops->sync(fs->io_ctx) : 0;
+}
+
 static ssize_t apfsrw_pread(struct apfsrw *fs, void *buf, size_t n, off_t off)
 {
-    return pread(fs->fd, buf, n, off + fs->base_off);
+    return fs->io_ops->read(fs->io_ctx, buf, n, (uint64_t)off) == 0
+        ? (ssize_t)n : -1;
 }
 
 static ssize_t apfsrw_pwrite(struct apfsrw *fs, const void *buf, size_t n,
     off_t off)
 {
-    return pwrite(fs->fd, buf, n, off + fs->base_off);
+    return fs->io_ops->write(fs->io_ctx, buf, n, (uint64_t)off) == 0
+        ? (ssize_t)n : -1;
 }
 #else
 ssize_t apfsrw_pread(struct apfsrw *fs, void *buf, size_t n, off_t off);
@@ -1108,9 +1156,6 @@ static int omap_lookup(struct apfsrw *fs, apfs_paddr_t omap_paddr,
 
 static int load_volume(struct apfsrw *fs)
 {
-#ifndef APFSRW_KERNEL
-    struct stat st;
-#endif
     struct apfs_omap_phys omap;
     struct apfs_omap_val ov;
     uint8_t *block;
@@ -1118,22 +1163,8 @@ static int load_volume(struct apfsrw *fs)
     uint32_t i;
     int err;
 
-#ifndef APFSRW_KERNEL
-    if (fstat(fs->fd, &st) != 0)
-        return APFSRW_EIO;
-    fs->image_blocks = (uint64_t)st.st_size / APFSRW_BLOCK_SIZE;
-    // a block device reports no size: its end is where a seek to the end lands
-    if (S_ISBLK(st.st_mode)) {
-        off_t end = lseek(fs->fd, 0, SEEK_END);
-
-        if (end > 0)
-            fs->image_blocks = (uint64_t)end / APFSRW_BLOCK_SIZE;
-    }
-#else
-    // apfsrw_open_kernel() already knows the device size
     if (fs->image_blocks == 0)
         return APFSRW_EIO;
-#endif
     fs->block_size = APFSRW_BLOCK_SIZE;
 
     block = calloc(1, fs->block_size);
@@ -1589,8 +1620,56 @@ int apfsrw_open_volume(const char *path, int writable, uint64_t xid,
         free(fs);
         return APFSRW_EIO;
     }
+    {
+        struct stat st;
+
+        if (fstat(fs->fd, &st) != 0) {
+            apfsrw_close(fs);
+            return APFSRW_EIO;
+        }
+        fs->image_blocks = (uint64_t)st.st_size / APFSRW_BLOCK_SIZE;
+        // a block device reports no size: its end is where a seek to the end lands
+        if (S_ISBLK(st.st_mode)) {
+            off_t end = lseek(fs->fd, 0, SEEK_END);
+
+            if (end > 0)
+                fs->image_blocks = (uint64_t)end / APFSRW_BLOCK_SIZE;
+        }
+    }
+    fs->io_ops = &fd_io_ops;
+    fs->io_ctx = fs;
     fs->writable = writable;
     fs->want_xid = xid;
+    err = load_volume(fs);
+    if (err != APFSRW_OK) {
+        apfsrw_close(fs);
+        return err;
+    }
+    *out = fs;
+    return APFSRW_OK;
+}
+
+int apfsrw_open_io(const struct apfsrw_io_ops *ops, void *ctx,
+    uint64_t image_blocks, int writable, uint64_t xid, uint32_t vol_slot,
+    struct apfsrw **out)
+{
+    struct apfsrw *fs;
+    int err;
+
+    if (ops == NULL || ops->read == NULL ||
+        (writable && ops->write == NULL) || image_blocks == 0 || out == NULL)
+        return APFSRW_EINVAL;
+    fs = calloc(1, sizeof(*fs));
+    if (fs == NULL)
+        return APFSRW_ENOMEM;
+    fs->fd = -1;
+    fs->io_ops = ops;
+    fs->io_ctx = ctx;
+    fs->image_blocks = image_blocks;
+    fs->writable = writable;
+    fs->want_xid = xid;
+    fs->vol_slot = vol_slot;
+    fs->role_pending = -1;
     err = load_volume(fs);
     if (err != APFSRW_OK) {
         apfsrw_close(fs);
@@ -3169,9 +3248,11 @@ static void punch_freed(struct apfsrw *fs, uint64_t *b, uint32_t n)
         while (j + 1 < n && b[j + 1] == b[j] + 1 && !block_frozen(fs, b[j + 1]))
             j++;
         bc_drop(fs, (apfs_paddr_t)b[i], b[j] - b[i] + 1);
-        if (apfsrw_punch(fs->fd, fs->base_off + (off_t)(b[i] * fs->block_size),
-            (off_t)((b[j] - b[i] + 1) * fs->block_size)) != 0)
-            return;                     // not a regular file, or no hole support
+        if (fs->io_ops->discard == NULL ||
+            fs->io_ops->discard(fs->io_ctx,
+                b[i] * (uint64_t)fs->block_size,
+                (b[j] - b[i] + 1) * (uint64_t)fs->block_size) != 0)
+            return;                     // not a regular file, or no discard support
         i = j + 1;
     }
 }
@@ -8179,6 +8260,8 @@ static int mkc_open(const char *path, uint64_t block_count, struct apfsrw **out)
     fs->base_off = at != NULL ? (off_t)strtoull(at + 2, NULL, 0) : 0;
     fs->fd = open(name, O_RDWR | O_CREAT, 0644);
     free(name);
+    fs->io_ops = &fd_io_ops;
+    fs->io_ctx = fs;
     fs->writable = 1;
     fs->role_pending = -1;
     fs->block_size = APFSRW_BLOCK_SIZE;
@@ -8225,7 +8308,7 @@ static uint16_t mkc_fq_limit(uint64_t count, uint64_t div, uint16_t cap)
     return (uint16_t)n;
 }
 
-int apfsrw_mkcontainer(const char *path, uint64_t block_count,
+static int mkcontainer_impl(struct apfsrw *fs, uint64_t block_count,
     const uint8_t uuid[16])
 {
     const uint32_t bs = APFSRW_BLOCK_SIZE, bpc = APFSRW_BLOCK_SIZE * 8;
@@ -8236,7 +8319,6 @@ int apfsrw_mkcontainer(const char *path, uint64_t block_count,
     const uint64_t fq_epn = (bs - sizeof(struct apfs_btree_node_phys) -
         sizeof(struct apfs_btree_info)) / 28U;
     const struct mkc_row *row = NULL;
-    struct apfsrw *fs = NULL;
     uint64_t chunks, cibs, ip_blocks, used_chunks, used, c, main_div;
     uint64_t data_base, ipbm_base, ip_base, omap, max_fs;
     uint32_t xp_data_blocks;
@@ -8245,13 +8327,13 @@ int apfsrw_mkcontainer(const char *path, uint64_t block_count,
     size_t i;
     int err;
 
-    if (path == NULL || uuid == NULL)
-        return APFSRW_EINVAL;
     for (i = 0; i < sizeof(mkc_rows) / sizeof(mkc_rows[0]); i++)
         if (block_count >= mkc_rows[i].blocks)
             row = &mkc_rows[i];
-    if (row == NULL)
+    if (row == NULL) {
+        apfsrw_close(fs);
         return APFSRW_EINVAL;
+    }
 
     chunks = (block_count + bpc - 1) / bpc;
     cibs = (chunks + cpcib - 1) / cpcib;
@@ -8277,12 +8359,11 @@ int apfsrw_mkcontainer(const char *path, uint64_t block_count,
         max_fs = APFS_NX_MAX_FILE_SYSTEMS;
     // one internal-pool bitmap block, and every CIB address inline in the space manager (no CABs)
     if (ip_blocks > bpc || addr_off + cibs * 8 > bs ||
-        cibs + used_chunks > ip_blocks)
+        cibs + used_chunks > ip_blocks) {
+        apfsrw_close(fs);
         return APFSRW_ENOTSUP;
+    }
 
-    err = mkc_open(path, block_count, &fs);
-    if (err != APFSRW_OK)
-        return err;
     b = calloc(1, bs);
     if (b == NULL) {
         err = APFSRW_ENOMEM;
@@ -8483,6 +8564,42 @@ out:
     free(b);
     apfsrw_close(fs);
     return err;
+}
+
+int apfsrw_mkcontainer(const char *path, uint64_t block_count,
+    const uint8_t uuid[16])
+{
+    struct apfsrw *fs = NULL;
+    int err;
+
+    if (path == NULL || uuid == NULL)
+        return APFSRW_EINVAL;
+    err = mkc_open(path, block_count, &fs);
+    if (err != APFSRW_OK)
+        return err;
+    return mkcontainer_impl(fs, block_count, uuid);
+}
+
+int apfsrw_mkcontainer_io(const struct apfsrw_io_ops *ops, void *ctx,
+    uint64_t block_count, const uint8_t uuid[16])
+{
+    struct apfsrw *fs;
+
+    if (ops == NULL || ops->read == NULL || ops->write == NULL ||
+        uuid == NULL || block_count == 0)
+        return APFSRW_EINVAL;
+    fs = calloc(1, sizeof(*fs));
+    if (fs == NULL)
+        return APFSRW_ENOMEM;
+    fs->fd = -1;
+    fs->io_ops = ops;
+    fs->io_ctx = ctx;
+    fs->writable = 1;
+    fs->role_pending = -1;
+    fs->block_size = APFSRW_BLOCK_SIZE;
+    fs->block_count = block_count;
+    fs->image_blocks = block_count;
+    return mkcontainer_impl(fs, block_count, uuid);
 }
 #endif /* !APFSRW_KERNEL */
 

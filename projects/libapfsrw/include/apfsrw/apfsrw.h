@@ -152,6 +152,21 @@ int apfsrw_open_xid(const char *path, int writable, uint64_t xid,
 // a path may also carry it as a trailing "@vN"
 int apfsrw_open_volume(const char *path, int writable, uint64_t xid,
     uint32_t vol_slot, struct apfsrw **out);
+
+// Custom userspace block I/O backend (for virtual block devices such as OverlayBD
+// without materializing a backing raw file). Offsets are bytes from container start;
+// the caller applies any GPT partition offset.
+struct apfsrw_io_ops {
+    int (*read)(void *ctx, void *buf, size_t n, uint64_t off);
+    int (*write)(void *ctx, const void *buf, size_t n, uint64_t off);
+    int (*sync)(void *ctx);                             // optional; NULL is no-op
+    int (*discard)(void *ctx, uint64_t off, uint64_t n); // optional; NULL ignored
+};
+int apfsrw_open_io(const struct apfsrw_io_ops *ops, void *ctx,
+    uint64_t image_blocks, int writable, uint64_t xid, uint32_t vol_slot,
+    struct apfsrw **out);
+int apfsrw_mkcontainer_io(const struct apfsrw_io_ops *ops, void *ctx,
+    uint64_t block_count, const uint8_t uuid[16]);
 // A vol_slot of APFSRW_SLOT_CONTAINER opens the container without a volume,
 // enough for apfsrw_create_volume on one that has none yet
 #define APFSRW_SLOT_CONTAINER 0xffffffffU
