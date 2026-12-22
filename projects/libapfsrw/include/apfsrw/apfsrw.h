@@ -195,6 +195,9 @@ int apfsrw_list_root(struct apfsrw *fs, apfsrw_dirent_cb cb, void *ctx);
 // path is '/'-separated. NULL or "/" lists the root. Symlinks are not followed
 int apfsrw_list_dir(struct apfsrw *fs, const char *path,
     apfsrw_dirent_cb cb, void *ctx);
+// Streaming read of [off, off+len) from an uncompressed file by file_id (returns APFSRW_ECOMPRESSED if decmpfs).
+int apfsrw_read_file_range_by_id(struct apfsrw *fs, uint64_t file_id,
+    uint64_t off, void *buf, size_t len, size_t *got_out);
 int apfsrw_read_root_file(struct apfsrw *fs, const char *path,
     uint8_t **data_out, size_t *size_out);
 int apfsrw_read_file(struct apfsrw *fs, const char *path,

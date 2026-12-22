@@ -1755,11 +1755,33 @@ static int list_leaf_cb(struct apfsrw *fs,
 
 struct read_extents_ctx {
     uint64_t stream_id;
+    uint64_t req_off;
+    uint64_t req_end;
     uint8_t *buf;
-    uint64_t size;
     uint64_t nextents;
     int err;
 };
+
+static int copy_extent_overlap(struct apfsrw *fs, struct read_extents_ctx *c,
+    uint64_t logical, uint64_t len, uint64_t phys)
+{
+    uint64_t ext_end = logical + len;
+    uint64_t ov0, ov1, take;
+    ssize_t n;
+
+    if (ext_end <= c->req_off || logical >= c->req_end || phys == 0)
+        return APFSRW_OK;
+    ov0 = logical > c->req_off ? logical : c->req_off;
+    ov1 = ext_end < c->req_end ? ext_end : c->req_end;
+    take = ov1 - ov0;
+    n = apfsrw_pread(fs, c->buf + (ov0 - c->req_off), (size_t)take,
+        (off_t)(phys * fs->block_size + (ov0 - logical)));
+    if (n < 0 || (uint64_t)n != take) {
+        c->err = APFSRW_EIO;
+        return 1;
+    }
+    return APFSRW_OK;
+}
 
 // One FILE_EXTENT record per extent, keyed by stream id and logical address, each copied to its
 // own offset (spec p.102). The low 56 bits of len_and_flags are bytes, phys_block_num 0 is a hole
@@ -1777,8 +1799,6 @@ static int read_extents_cb(struct apfsrw *fs,
         uint16_t val_len;
         const struct apfs_j_file_extent_key *key;
         const struct apfs_j_file_extent_val *val;
-        uint64_t logical, len, phys;
-        ssize_t n;
         int err;
 
         err = btree_entry(fs, node, info, i, &keyp, &key_len, &valp,
@@ -1794,21 +1814,11 @@ static int read_extents_cb(struct apfsrw *fs,
 
         c->nextents++;
         val = (const struct apfs_j_file_extent_val *)valp;
-        logical = rd64(&key->logical_addr);
-        len = rd64(&val->len_and_flags) & APFS_FILE_EXTENT_LEN_MASK;
-        phys = rd64(&val->phys_block_num);
-        if (logical >= c->size)
-            continue;
-        if (len > c->size - logical)
-            len = c->size - logical;
-        if (phys == 0)
-            continue;                    // sparse hole: already zeroed
-        n = apfsrw_pread(fs, c->buf + logical, (size_t)len,
-            (off_t)(phys * fs->block_size));
-        if (n < 0 || (uint64_t)n != len) {
-            c->err = APFSRW_EIO;
-            return 1;
-        }
+        err = copy_extent_overlap(fs, c, rd64(&key->logical_addr),
+            rd64(&val->len_and_flags) & APFS_FILE_EXTENT_LEN_MASK,
+            rd64(&val->phys_block_num));
+        if (err != APFSRW_OK)
+            return err;
     }
     return APFSRW_OK;
 }
@@ -1824,7 +1834,6 @@ static int read_fext_cb(struct apfsrw *fs,
     for (i = 0; i < rd32(&node->btn_nkeys); i++) {
         const void *keyp, *valp;
         uint16_t key_len, val_len;
-        uint64_t logical, len, phys;
         int err = btree_entry(fs, node, info, i, &keyp, &key_len, &valp, &val_len);
 
         if (err != APFSRW_OK)
@@ -1832,31 +1841,25 @@ static int read_fext_cb(struct apfsrw *fs,
         if (key_len < 16 || val_len < 16 || rd64(keyp) != c->stream_id)
             continue;
         c->nextents++;
-        logical = rd64((const uint8_t *)keyp + 8);
-        len = rd64(valp) & APFS_FILE_EXTENT_LEN_MASK;
-        phys = rd64((const uint8_t *)valp + 8);
-        if (logical >= c->size || phys == 0)
-            continue;
-        if (len > c->size - logical)
-            len = c->size - logical;
-        if (apfsrw_pread(fs, c->buf + logical, (size_t)len,
-            (off_t)(phys * fs->block_size)) != (ssize_t)len) {
-            c->err = APFSRW_EIO;
-            return 1;
-        }
+        err = copy_extent_overlap(fs, c, rd64((const uint8_t *)keyp + 8),
+            rd64(valp) & APFS_FILE_EXTENT_LEN_MASK,
+            rd64((const uint8_t *)valp + 8));
+        if (err != APFSRW_OK)
+            return err;
     }
     return APFSRW_OK;
 }
 
-static int read_extents(struct apfsrw *fs, uint64_t stream_id, uint8_t *buf,
-    uint64_t size)
+static int read_extents_range(struct apfsrw *fs, uint64_t stream_id,
+    uint64_t off, uint8_t *buf, uint64_t len)
 {
     struct read_extents_ctx c;
     int err;
 
     c.stream_id = stream_id;
+    c.req_off = off;
+    c.req_end = off + len;
     c.buf = buf;
-    c.size = size;
     c.nextents = 0;
     c.err = APFSRW_OK;
     err = btree_walk_leaves_oid(fs, fs->root_tree_paddr, stream_id, stream_id,
@@ -1874,6 +1877,12 @@ static int read_extents(struct apfsrw *fs, uint64_t stream_id, uint8_t *buf,
         // Report that, a zero-filled buffer would be worse
         return APFSRW_ECOMPRESSED;
     return c.err;
+}
+
+static int read_extents(struct apfsrw *fs, uint64_t stream_id, uint8_t *buf,
+    uint64_t size)
+{
+    return read_extents_range(fs, stream_id, 0, buf, size);
 }
 
 struct stat_ctx {
@@ -2362,6 +2371,32 @@ int apfsrw_list_dir(struct apfsrw *fs, const char *path, apfsrw_dirent_cb cb,
     c.user = ctx;
     return btree_walk_leaves_oid(fs, fs->root_tree_paddr, id, id,
         list_leaf_cb, &c);
+}
+
+int apfsrw_read_file_range_by_id(struct apfsrw *fs, uint64_t file_id,
+    uint64_t off, void *buf, size_t len, size_t *got_out)
+{
+    uint64_t file_size, stream_id, want;
+    int err;
+
+    if (fs == NULL || got_out == NULL || (buf == NULL && len != 0))
+        return APFSRW_EINVAL;
+    err = lookup_inode(fs, file_id, &file_size, &stream_id);
+    if (err != APFSRW_OK)
+        return err;
+    if (off >= file_size || len == 0) {
+        *got_out = 0;
+        return APFSRW_OK;
+    }
+    want = file_size - off;
+    if (want > (uint64_t)len)
+        want = (uint64_t)len;
+    memset(buf, 0, (size_t)want);
+    err = read_extents_range(fs, stream_id, off, (uint8_t *)buf, want);
+    if (err != APFSRW_OK)
+        return err;
+    *got_out = (size_t)want;
+    return APFSRW_OK;
 }
 
 int apfsrw_list_root(struct apfsrw *fs, apfsrw_dirent_cb cb, void *ctx)
