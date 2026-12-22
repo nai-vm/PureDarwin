@@ -2209,11 +2209,52 @@ int apfsrw_list_xattrs(struct apfsrw *fs, const char *path,
     return (err == 1) ? APFSRW_OK : err;
 }
 
+static int stat_inode_ctx(struct apfsrw *fs, uint64_t file_id,
+    struct inode_ctx *ic)
+{
+    int err;
+
+    memset(ic, 0, sizeof(*ic));
+    ic->file_id = file_id;
+    err = btree_walk_leaves_oid(fs, fs->root_tree_paddr, file_id, file_id,
+        inode_leaf_cb, ic);
+    if (err != APFSRW_OK && err != 1)
+        return err;
+    return ic->found ? APFSRW_OK : APFSRW_ENOENT;
+}
+
+int apfsrw_stat_inode(struct apfsrw *fs, uint64_t file_id,
+    struct apfsrw_inode_info *out)
+{
+    struct inode_ctx ic;
+    int err;
+
+    if (fs == NULL || out == NULL)
+        return APFSRW_EINVAL;
+    err = stat_inode_ctx(fs, file_id, &ic);
+    if (err != APFSRW_OK)
+        return err;
+    memset(out, 0, sizeof(*out));
+    out->file_id = file_id;
+    out->size = ic.size;
+    out->mode = ic.mode;
+    out->uid = ic.uid;
+    out->gid = ic.gid;
+    out->nlink = (ic.mode & 0170000) == 0040000 ? ic.nlink + 2 : ic.nlink;
+    out->bsd_flags = ic.bsd_flags;
+    out->atime_ns = ic.atime;
+    out->mtime_ns = ic.mtime;
+    out->ctime_ns = ic.ctime;
+    out->crtime_ns = ic.crtime;
+    return APFSRW_OK;
+}
+
 int apfsrw_stat_file(struct apfsrw *fs, const char *path,
     struct apfsrw_file_stat *out)
 {
+    struct inode_ctx ic;
     struct stat_ctx c;
-    uint64_t file_id, size, stream_id;
+    uint64_t file_id;
     int err;
 
     if (fs == NULL || path == NULL || out == NULL)
@@ -2221,38 +2262,28 @@ int apfsrw_stat_file(struct apfsrw *fs, const char *path,
     err = resolve_path(fs, path, &file_id, NULL);
     if (err != APFSRW_OK)
         return err;
-    err = lookup_inode(fs, file_id, &size, &stream_id);
+    err = stat_inode_ctx(fs, file_id, &ic);
     if (err != APFSRW_OK)
         return err;
-    {
-        struct inode_ctx ic;
-
-        memset(&ic, 0, sizeof(ic));
-        ic.file_id = file_id;
-        err = btree_walk_leaves_oid(fs, fs->root_tree_paddr, file_id,
-            file_id, inode_leaf_cb, &ic);
-        if (err != APFSRW_OK && err != 1)
-            return err;
-        out->mode = ic.mode;
-        out->uid = ic.uid;
-        out->gid = ic.gid;
-        out->bsd_flags = ic.bsd_flags;
-        out->nlink = (ic.mode & 0170000) == 0040000 ? ic.nlink + 2 : ic.nlink;
-        out->atime_ns = ic.atime;
-        out->mtime_ns = ic.mtime;
-        out->ctime_ns = ic.ctime;
-        out->crtime_ns = ic.crtime;
-    }
+    out->mode = ic.mode;
+    out->uid = ic.uid;
+    out->gid = ic.gid;
+    out->bsd_flags = ic.bsd_flags;
+    out->nlink = (ic.mode & 0170000) == 0040000 ? ic.nlink + 2 : ic.nlink;
+    out->atime_ns = ic.atime;
+    out->mtime_ns = ic.mtime;
+    out->ctime_ns = ic.ctime;
+    out->crtime_ns = ic.crtime;
     memset(&c, 0, sizeof(c));
-    c.stream_id = stream_id;
+    c.stream_id = ic.private_id;
     // extent keys carry the stream id, so only that range is walked
-    err = btree_walk_leaves_oid(fs, fs->root_tree_paddr, stream_id, stream_id,
-        stat_cb, &c);
+    err = btree_walk_leaves_oid(fs, fs->root_tree_paddr, ic.private_id,
+        ic.private_id, stat_cb, &c);
     if (err != APFSRW_OK && err != 1)
         return err;
     out->file_id = file_id;
-    out->stream_id = stream_id;
-    out->size = size;
+    out->stream_id = ic.private_id;
+    out->size = ic.size;
     out->num_extents = c.nextents;
     out->num_holes = c.nholes;
     out->extent_bytes = c.bytes;
@@ -2454,6 +2485,20 @@ int apfsrw_list_dir(struct apfsrw *fs, const char *path, apfsrw_dirent_cb cb,
     c.cb = cb;
     c.user = ctx;
     return btree_walk_leaves_oid(fs, fs->root_tree_paddr, id, id,
+        list_leaf_cb, &c);
+}
+
+int apfsrw_list_dir_by_id(struct apfsrw *fs, uint64_t dir_id,
+    apfsrw_dirent_cb cb, void *ctx)
+{
+    struct list_ctx c;
+
+    if (fs == NULL || cb == NULL)
+        return APFSRW_EINVAL;
+    c.parent_id = dir_id;
+    c.cb = cb;
+    c.user = ctx;
+    return btree_walk_leaves_oid(fs, fs->root_tree_paddr, dir_id, dir_id,
         list_leaf_cb, &c);
 }
 

@@ -208,8 +208,27 @@ int apfsrw_get_space_info(struct apfsrw *fs, struct apfsrw_space_info *out);
 int apfsrw_spaceman_reconcile(struct apfsrw *fs, uint32_t *fixed, int64_t *delta);
 int apfsrw_list_root(struct apfsrw *fs, apfsrw_dirent_cb cb, void *ctx);
 // path is '/'-separated. NULL or "/" lists the root. Symlinks are not followed
+struct apfsrw_inode_info {
+    uint64_t file_id;
+    uint64_t size;
+    uint16_t mode;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t nlink;
+    uint32_t bsd_flags;
+    uint64_t atime_ns;
+    uint64_t mtime_ns;
+    uint64_t ctime_ns;
+    uint64_t crtime_ns;
+};
+
 int apfsrw_list_dir(struct apfsrw *fs, const char *path,
     apfsrw_dirent_cb cb, void *ctx);
+int apfsrw_list_dir_by_id(struct apfsrw *fs, uint64_t dir_id,
+    apfsrw_dirent_cb cb, void *ctx);
+// Single B-tree lookup of an inode's attributes by file_id (no path walk, no extent/xattr scan).
+int apfsrw_stat_inode(struct apfsrw *fs, uint64_t file_id,
+    struct apfsrw_inode_info *out);
 // Streaming read of [off, off+len) from an uncompressed file by file_id (returns APFSRW_ECOMPRESSED if decmpfs).
 int apfsrw_read_file_range_by_id(struct apfsrw *fs, uint64_t file_id,
     uint64_t off, void *buf, size_t len, size_t *got_out);
