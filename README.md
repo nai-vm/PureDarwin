@@ -36,6 +36,20 @@ macOS hosts build components, including the kernel and libSystem, but not images
 
 See [Getting Started](https://www.puredarwin.org/handbook/getting-started.html) for the full version.
 
+### Incremental ARM64 VIRT kernel builds
+
+On Apple Silicon, [tools/build-kc.sh](tools/build-kc.sh) can reuse a locally built ARM64 VIRT debug collection. Use a checkout with submodules initialized and a matching Nix result. Keep the writable build directory outside the checkout, on a path without spaces.
+
+```sh
+work="$HOME/pd-kernel-build"
+nix build --no-write-lock-file .#kc.arm64.virt.debug
+tools/build-kc.sh "$PWD" "$PWD/result" "$work"
+```
+
+Repeat only the last command after editing XNU C, C++, assembly or header files. The first invocation populates a private tree and compiles XNU. Later runs invoke the generated Make command with `install_kernels` and use the compiler's dependency files. The first repeat can refresh generated headers such as `sysproto.h`. Check the `CC` lines to see which objects changed.
+
+The script reuses the baseline's tools, kexts and layout, then publishes `$work/kernel` after `kc-check.py` passes. Warm builds can retain the original kernel version string. Use a fresh baseline and build directory when changing the toolchain, build rules, kext ABI or sources outside XNU. Use the regular Nix build for releases.
+
 ## Updating an installed system
 
 Installed systems and disk images with an ext4 root keep each system in `/nix/store`. `pd-update switch` moves to the latest one of the stream, `pd-update rollback` goes back, and `pd-update list` shows what is there. Changes made in `/etc` are kept, the system's own version is then beside the file as `<name>.pd-new`.
